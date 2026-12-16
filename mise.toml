@@ -3,7 +3,7 @@ minimum_release_age = "7d"
 
 [tools]
 # Language runtimes used by agents and project scripts.
-python = ["3.9", "3.10"]
+python = ["3.9", "3.10", "3.12"]
 go = "1.25.12"
 node = "24.18.0"
 rust = "1.97.1"
@@ -22,7 +22,7 @@ helm = "latest"
 
 
 # Python tooling.
-"pipx:black" = "latest"
+"pipx:black" = { version = "latest", python = "3.12" }
 
 # Go tooling.
 "go:golang.org/x/tools/gopls" = "latest"
@@ -30,7 +30,7 @@ helm = "latest"
 # Formatters, linters, and language servers installed from npm.
 "go:mvdan.cc/sh/v3/cmd/shfmt" = "latest"
 "npm:@biomejs/biome" = "latest"
-"npm:@mermaid-js/mermaid-cli" = "latest"
+"npm:@mermaid-js/mermaid-cli" = "11.15.0"
 "npm:dockerfile-language-server-nodejs" = "latest"
 "npm:@vue/language-server" = "latest"
 "npm:bash-language-server" = "latest"
@@ -44,7 +44,7 @@ helm = "latest"
 "npm:@colbymchenry/codegraph" = "latest"
 
 # Python linters/type checkers exposed through pipx.
-"pipx:basedpyright" = "latest"
+"pipx:basedpyright" = { version = "latest", python = "3.12" }
 "pipx:ruff" = "latest"
 
 "github:artifacthub/hub" = "latest"

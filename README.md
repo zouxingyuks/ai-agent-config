@@ -103,6 +103,32 @@ TARGET_DIR=/path/to/mise-config ./mise.sh link
 （本脚本的目标文件名固定为 `config.toml`）。配置路径可通过 `herdr --help` 确认。
 已运行的 Herdr 可用 `herdr server reload-config` 应用配置修改。
 
+Spaces 的两行布局由本地插件 `herdr/plugins/space-titles` 提供会话标题：第一行是状态图标与
+OpenCode 会话名（移除 `OC | ` 前缀），第二行保留 Workspace 名称、Git 分支与变更状态。
+插件取每个 Workspace 当前活动 Tab 中所选 Pane 的终端标题；没有有效 OpenCode 标题时回退到
+Workspace 名称，不修改 Workspace、Tab、Pane 的实际名称或 Agent 状态。标题依赖终端上报，
+可能已被 OpenCode 截短；Herdr metadata 最多保留 80 个字符。该布局只作用于展开的 Spaces 侧边栏。
+
+需要 Herdr ≥ 0.9.5 和 Python ≥ 3.9（仅标准库，支持 Linux/macOS）。每台机器需单独链接插件；
+`herdr.sh link` 仍只管理配置文件。在仓库根目录执行：
+
+```bash
+herdr plugin link "$PWD/herdr/plugins/space-titles"
+herdr plugin action invoke local.space-titles.start
+herdr server reload-config
+```
+
+插件随 Herdr 服务启动自动运行；首次链接或重新启用后需手动调用 `start`，重复调用不会启动多个同步进程。
+标题通过事件订阅更新，只在显示内容变化时写入 metadata；每 5 秒检查插件是否仍启用。
+禁用或取消链接后，同步进程会在检查时退出并清除自有 metadata；未运行插件时项目名仍保留在第二行。
+若使用 SSH 连接，插件需链接在会话所在服务器，Spaces 布局则配置在客户端。
+
+```bash
+herdr plugin disable local.space-titles
+herdr plugin enable local.space-titles
+herdr plugin action invoke local.space-titles.start
+```
+
 [herdr-reviewr](https://github.com/persiyanov/herdr-reviewr) 提供 diff 审查和向 Agent 发送行评论的面板，
 要求 Herdr ≥ 0.9.3。每台机器需单独安装插件，`herdr.sh link` 不负责安装：
 

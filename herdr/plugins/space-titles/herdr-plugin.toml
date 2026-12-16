@@ -1,0 +1,15 @@
+id = "local.space-titles"
+name = "Space session titles"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Show the active OpenCode session title in Spaces without renaming workspaces."
+platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["python3", "sync.py"]
+
+[[actions]]
+id = "start"
+title = "Start Space title sync"
+contexts = ["workspace"]
+command = ["python3", "sync.py"]

@@ -7,6 +7,12 @@ auto_switch = false
 [ui]
 status_indicators = "dots"
 
+[ui.sidebar.spaces]
+rows = [
+  ["state_icon", "$config_session_title"],
+  ["workspace", "branch", "git_status"],
+]
+
 [ui.sidebar.agents.rows_by_agent]
 opencode = [
   ["state_icon", "agent", "state_text"],

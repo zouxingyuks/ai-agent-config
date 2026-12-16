@@ -84,7 +84,7 @@
     }
   },
   "plugins": [
-    "@infituit/opencode-acp@2.0.0-alpha.15"
+    "@infituit/opencode-acp@2.0.0-alpha.20"
   ],
   "share": "disabled",
   "watcher": {

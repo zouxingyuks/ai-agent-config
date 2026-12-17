@@ -364,7 +364,7 @@
         "disableMaxOutputTokens": true,
         "headerTimeout": 60000,
         "timeout": 600000,
-        "chunkTimeout": 60000
+        "chunkTimeout": 180000
       },
       "models": {
         "astra-6": {
@@ -385,9 +385,6 @@
             "reasoning": {
               "supported": true
             }
-          },
-          "compatibility": {
-            "reasoningField": "reasoning_content"
           },
           "variants": [
             {
@@ -450,9 +447,6 @@
               "supported": true
             }
           },
-          "compatibility": {
-            "reasoningField": "reasoning_content"
-          },
           "variants": [
             {
               "id": "high",
@@ -506,9 +500,6 @@
             "reasoning": {
               "supported": true
             }
-          },
-          "compatibility": {
-            "reasoningField": "reasoning_content"
           },
           "variants": [
             {

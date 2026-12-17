@@ -101,7 +101,7 @@
       "model": {
         "providerID": "openai",
         "model": "luna-6",
-        "variant": "high"
+        "variant": "low"
       }
     },
     "plan": {

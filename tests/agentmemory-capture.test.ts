@@ -20,10 +20,13 @@ function contextFor() {
   let subscriptionSignal: AbortSignal | undefined;
   const hooks = new Map<string, (event: any) => Promise<void> | void>();
   const toolHooks = new Map<string, (event: any) => Promise<void> | void>();
+  const commands = new Map<string, any>();
+  const prompts: any[] = [];
   const context = {
+    app: { version: "2.6.6" },
     location: { directory: process.cwd() },
-    config: {},
-    event: { subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+    command: { transform: async (register: any) => register({ add: (command: any) => commands.set(command.name, command) }) },
+    event: { subscribe: async function* ({ signal, types }: { signal: AbortSignal; types: string[] }) {
       subscriptionSignal = signal;
       const abort = () => { wake?.(undefined); wake = undefined; };
       signal.addEventListener("abort", abort, { once: true });
@@ -32,14 +35,19 @@ function contextFor() {
           const pending = events.shift() ?? await new Promise<Pending | undefined>((resolve) => { wake = resolve; });
           wake = undefined;
           if (!pending) break;
-          try { yield pending.event; } finally { pending.done(); }
+          try {
+            if (types.includes(pending.event.type)) yield pending.event;
+          } finally { pending.done(); }
         }
       } finally {
         signal.removeEventListener("abort", abort);
         for (const pending of events.splice(0)) pending.done();
       }
     } },
-    session: { hook: async (name: string, callback: any) => {
+    session: {
+      get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: process.cwd() }, time: { idle: 1 } }),
+      prompt: async (event: any) => { prompts.push(event); },
+      hook: async (name: string, callback: any) => {
       hooks.set(name, callback);
       return { dispose: async () => { hooks.delete(name); } };
     } },
@@ -51,7 +59,8 @@ function contextFor() {
   return {
     context,
     hooks,
-    toolHooks,
+    toolHooks, commands, prompts,
+    after: (event: any) => toolHooks.get("execute.after")!(event),
     get signal() { return subscriptionSignal; },
     emit(event: any) {
       return new Promise<void>((done) => {
@@ -103,405 +112,164 @@ afterEach(async () => {
   }
 });
 
-test("correlates permission replies with the permission prompt context", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
+async function capture() {
+  const requests: Array<{ path: string; body: any }> = [];
+  const observations: any[] = [];
+  let end: Record<string, unknown> = { success: true, ended: true };
   globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
+    const path = new URL(String(url)).pathname.replace("/agentmemory", "");
+    const body = JSON.parse(String(init?.body));
+    requests.push({ path, body });
+    if (path === "/observe") observations.push(body);
+    return Response.json(path === "/session/end" ? end : {});
   }) as typeof fetch;
   const plugin = await setup();
+  return {
+    ...plugin, observations, requests,
+    paths: () => requests.map(({ path }) => path),
+    endResult: (result: Record<string, unknown>) => { end = result; },
+    command: (sessionID: string) => plugin.commands.get("session-end").execute({ sessionID, delivery: "queue" }),
+  };
+}
 
-  await plugin.emit({ type: "permission.asked", properties: {
-    id: "per-1",
-    sessionID: "session-1",
-    permission: "bash",
-    patterns: ["git status", "git show *"],
-    metadata: { token: "private" },
+test("correlates permission replies only within the requesting session and consumes them once", async () => {
+  const { emit, observations } = await capture();
+  const sessionID = "session-1";
+  await emit({ type: "permission.asked", data: {
+    id: "per-1", sessionID, action: "shell", resources: ["git status", "git show *"], metadata: { token: "private" },
   } });
-  await plugin.emit({ type: "permission.replied", properties: {
-    requestID: "per-1",
-    sessionID: "session-1",
-    reply: "once",
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  const reply = observations.find((observation) => observation.hookType === "permission_replied");
-  expect(reply?.data).toEqual({
-    permission_id: "per-1",
-    response: "once",
-    permission: "bash",
-    pattern: "git status, git show *",
-    patterns: ["git status", "git show *"],
-    tool_call_id: null,
-    title: "bash",
+  for (const sid of ["other", sessionID, sessionID]) {
+    await emit({ type: "permission.replied", data: { requestID: "per-1", sessionID: sid, reply: "once" } });
+  }
+  expect(observations.map((o) => o.hookType)).toEqual(["notification", "permission_replied"]);
+  expect(observations[1].data).toEqual({
+    permission_id: "per-1", response: "once", permission: "shell", pattern: "git status, git show *",
+    patterns: ["git status", "git show *"], tool_call_id: null, title: "shell",
   });
   expect(JSON.stringify(observations)).not.toContain("private");
 });
 
-test("ends a session from the session-end command and ignores later capture", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "command.executed", properties: {
-    name: "session-end",
-    sessionID: "session-ended",
-    arguments: "",
-  } });
-  await plugin.prompt("session-ended", "after end");
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/session/end")).map((request) => request.body))
-    .toEqual([{ sessionId: "session-ended" }]);
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
+test("registers a fresh standalone session once even when the subscription misses creation", async () => {
+  const { context, prompt, emit, paths, requests } = await capture();
+  const sessionID = "late";
+  context.session.get = async () => ({ id: sessionID, location: { directory: "/standalone" }, time: { created: 1, updated: 2 } } as any);
+  await prompt(sessionID, "first");
+  await emit({ type: "session.created", data: { sessionID, location: { directory: "/standalone" } } });
+  await prompt(sessionID, "second");
+  expect(paths()).toEqual(["/session/start", "/observe", "/observe"]);
+  expect(requests[0].body).toMatchObject({ sessionId: sessionID, project: "standalone", cwd: "/standalone" });
 });
 
-test("skips permission replies without prompt context", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "permission.replied", properties: {
-    requestID: "missing",
-    sessionID: "session-2",
-    reply: "once",
-  } });
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
+test("does not restart a resumed session or treat literal prompt text as a command", async () => {
+  const { prompt, paths } = await capture();
+  await prompt("existing", "/session-end");
+  expect(paths()).toEqual(["/observe"]);
 });
 
-test("correlates removed messages with the last message update", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.updated", properties: {
-    sessionID: "session-3",
-    info: {
-      id: "msg-1",
-      sessionID: "session-3",
-      role: "assistant",
-      parentID: "msg-parent",
-      modelID: "model-1",
-      providerID: "provider-1",
-      mode: "build",
-      finish: "stop",
-    },
-  } });
-  await plugin.emit({ type: "message.removed", properties: {
-    sessionID: "session-3",
-    messageID: "msg-1",
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  const removed = observations.find((observation) => observation.hookType === "message_removed");
-  expect(removed?.data).toEqual({
-    messageID: "msg-1",
-    role: "assistant",
-    parentID: "msg-parent",
-    modelID: "model-1",
-    providerID: "provider-1",
-    mode: "build",
-    finish: "stop",
-    error: null,
-  });
+test("only a confirmed session-end command stops capture and prompts for confirmation", async () => {
+  const { command, endResult, prompt, modelContext, prompts, paths, after, emit } = await capture();
+  endResult({ success: true, ended: false, reason: "not_found" });
+  await expect(command("s")).rejects.toThrow("did not confirm");
+  expect(prompts).toEqual([]);
+  await prompt("s", "still open");
+  endResult({ success: true, ended: true });
+  await command("s");
+  expect(prompts).toEqual([{ sessionID: "s", delivery: "queue", text: expect.stringContaining("should not be reused") }]);
+  await prompt("s", "after end");
+  await after({ sessionID: "s", tool: "read", id: "1", status: "completed", result: {} });
+  await emit({ type: "session.execution.succeeded", data: { sessionID: "s" } });
+  expect(await modelContext("s")).toEqual([]);
+  await emit({ type: "session.deleted", data: { sessionID: "s" } });
+  expect(paths()).toEqual(["/session/end", "/observe", "/session/end", "/crystals/auto", "/consolidate-pipeline"]);
 });
 
-test("skips assistant messages without errors", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.updated", properties: {
-    sessionID: "session-assistant-success",
-    info: {
-      id: "msg-success",
-      sessionID: "session-assistant-success",
-      role: "assistant",
-      modelID: "model-1",
-      providerID: "provider-1",
-      finish: "stop",
-      tokens: { input: 1, output: 2 },
-    },
-  } });
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
+test("session deletion ends the matching backend session without repeating completed work", async () => {
+  const { emit, endResult, paths, requests } = await capture();
+  endResult({ success: true, ended: false, reason: "already_completed" });
+  await emit({ type: "session.deleted", data: { sessionID: "removed" } });
+  expect(paths()).toEqual(["/session/end"]);
+  expect(requests[0].body).toEqual({ sessionId: "removed" });
 });
 
-test("keeps assistant messages with errors", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.updated", properties: {
-    sessionID: "session-assistant-error",
-    info: {
-      id: "msg-error",
-      sessionID: "session-assistant-error",
-      role: "assistant",
-      modelID: "model-1",
-      providerID: "provider-1",
-      error: { message: "provider timeout" },
-    },
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  expect(observations).toHaveLength(1);
-  expect(observations[0].hookType).toBe("assistant_message");
-  expect(observations[0].data.error).toBe("provider timeout");
+test("summarizes on completed execution and successful compaction, not on telemetry or normal text", async () => {
+  const { emit, paths } = await capture();
+  const data = { sessionID: "s", assistantMessageID: "a" };
+  await emit({ type: "session.renamed", data: { ...data, title: "new" } });
+  await emit({ type: "session.text.ended", data: { ...data, text: "do not record normal messages" } });
+  await emit({ type: "session.step.ended", data: { ...data, finish: "stop" } });
+  await emit({ type: "session.compaction.failed", data });
+  expect(paths()).toEqual([]);
+  await emit({ type: "session.compaction.ended", data: { ...data, reason: "manual", text: "summary" } });
+  await emit({ type: "session.execution.succeeded", data });
+  await emit({ type: "session.status", data: { ...data, status: { type: "idle" } } });
+  expect(paths()).toEqual(["/summarize"]);
+  await emit({ type: "session.execution.started", data });
+  await emit({ type: "session.execution.succeeded", data });
+  expect(paths()).toEqual(["/summarize", "/summarize"]);
 });
 
-test("skips removed messages without message update context", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.removed", properties: {
-    sessionID: "session-4",
-    messageID: "missing",
-  } });
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
+test("summarizes again when a model step follows automatic compaction", async () => {
+  const { emit, requests } = await capture();
+  const data = { sessionID: "s", assistantMessageID: "a" };
+  await emit({ type: "session.compaction.ended", data: { ...data, reason: "auto", text: "summary" } });
+  await emit({ type: "session.execution.succeeded", data: { sessionID: "other" } });
+  await emit({ type: "session.step.started", data });
+  await emit({ type: "session.execution.succeeded", data });
+  expect(requests.map(({ path, body }) => [path, body.sessionId])).toEqual([
+    ["/summarize", "s"], ["/summarize", "other"], ["/summarize", "s"],
+  ]);
 });
 
-test("skips empty agentmemory search tool results", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-5",
-    part: {
-      type: "tool",
-      sessionID: "session-5",
-      callID: "call-1",
-      tool: "agentmemory_memory_recall",
-      state: {
-        status: "completed",
-        input: { query: "missing" },
-        output: { results: [], tokens_used: 10 },
-      },
-    },
-  } });
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
+test("captures nonempty final reasoning, retry and status messages, but not deltas", async () => {
+  const { emit, observations } = await capture();
+  const data = { sessionID: "s", assistantMessageID: "msg", ordinal: 0 };
+  await emit({ type: "session.reasoning.delta", data: { ...data, delta: "streaming" } });
+  for (const text of ["  ", "  fixture text  "]) {
+    await emit({ type: "session.reasoning.ended", data: { ...data, text } });
+    await emit({ type: "session.retry.scheduled", data: { ...data, attempt: 2, error: { message: text } } });
+    await emit({ type: "session.status", data: { sessionID: "s", status: { type: "retry", attempt: 2, message: text } } });
+  }
+  expect(observations.map(({ hookType, data }) => [hookType, data])).toEqual([
+    ["reasoning", { messageID: "msg", text: "fixture text" }],
+    ["retry_attempt", { messageID: "msg", attempt: 2, error: "fixture text" }],
+    ["session_status", { status_type: "retry", attempt: 2, message: "fixture text" }],
+  ]);
 });
 
-test("keeps non-empty agentmemory search tool results", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-6",
-    part: {
-      type: "tool",
-      sessionID: "session-6",
-      callID: "call-1",
-      tool: "agentmemory_memory_recall",
-      state: {
-        status: "completed",
-        input: { query: "permission" },
-        output: { results: [{ title: "Permission hook fix" }], tokens_used: 10 },
-      },
-    },
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  expect(observations).toHaveLength(1);
-  expect(observations[0].hookType).toBe("post_tool_use");
-  expect(observations[0].data.tool_name).toBe("agentmemory_memory_recall");
+test("reports provider failures without recording raw response bodies", async () => {
+  const { emit, observations } = await capture();
+  const error = { type: "provider", message: "provider timeout", response: { body: "private" } };
+  await emit({ type: "session.step.failed", data: { sessionID: "s", assistantMessageID: "a", error } });
+  await emit({ type: "session.execution.failed", data: { sessionID: "s", error } });
+  expect(observations[0]).toMatchObject({ hookType: "assistant_message", data: { messageID: "a", error: "provider timeout" } });
+  expect(observations[1]).toMatchObject({ hookType: "post_tool_failure", data: { tool_name: "session.error" } });
+  expect(JSON.stringify(observations)).not.toContain("private");
 });
 
-test("skips session updates even with titles or change summaries", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "session.updated", properties: {
-    sessionID: "session-7",
-    info: {
-      id: "session-7",
-      title: "Update agentmemory capture",
-      summary: {
-        files: ["register_defs.go", "oper_def_uninstall_node.go", "backend/AGENTS.md"],
-      },
-    },
-  } });
-  await plugin.emit({ type: "session.updated", properties: {
-    info: {
-      id: "session-7",
-      title: "Update agentmemory capture",
-      summary: { additions: 2, deletions: 1, files: 1 },
-    },
-  } });
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
+test("captures tool errors and filters empty AgentMemory results for structured and text output", async () => {
+  const { after, observations } = await capture();
+  const event = { sessionID: "s", tool: "agentmemory_memory_smart_search", status: "completed", input: {}, codemode: true };
+  await after({ ...event, id: "empty", result: { output: { results: [] } } });
+  await after({ ...event, id: "empty2", result: { content: [{ type: "text", text: '{"results":[]}' }] } });
+  await after({ ...event, id: "found", result: { output: { results: ["hit"] } } });
+  await after({ ...event, id: "failed", status: "error", error: { message: "denied Bearer private" } });
+  expect(observations.map((o) => o.hookType)).toEqual(["post_tool_use", "post_tool_failure"]);
+  expect(observations[0].data.tool_output).toContain("hit");
+  expect(observations[1].data).toMatchObject({ call_id: "failed", tool_output: expect.stringContaining("denied") });
+  expect(JSON.stringify(observations)).not.toContain("private");
 });
 
-test("keeps session diffs that include changed line counts", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "session.diff", properties: {
-    sessionID: "session-8",
-    diff: [
-      { file: "backend/register_defs.go", additions: 2, deletions: 1 },
-    ],
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  expect(observations).toHaveLength(1);
-  expect(observations[0].hookType).toBe("session_diff");
-  expect(observations[0].data).toMatchObject({
-    files: ["backend/register_defs.go"],
-    additions: 2,
-    deletions: 1,
-  });
-});
-
-test("skips lifecycle and telemetry-only events", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "session.status", properties: {
-    sessionID: "session-9",
-    status: { type: "idle" },
-  } });
-  await plugin.emit({ type: "session.compacted", properties: {
-    sessionID: "session-9",
-  } });
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-9",
-    part: { type: "step-finish", sessionID: "session-9", messageID: "msg-1" },
-  } });
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-9",
-    part: { type: "compaction", sessionID: "session-9", messageID: "msg-2", auto: true },
-  } });
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-9",
-    part: { type: "agent", sessionID: "session-9", messageID: "msg-3", name: "build" },
-  } });
-  await plugin.modelContext("session-9");
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
-});
-
-test("keeps session status when it carries a message", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "session.status", properties: {
-    sessionID: "session-10",
-    status: { type: "error", attempt: 2, message: "provider timeout" },
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  expect(observations).toHaveLength(1);
-  expect(observations[0].hookType).toBe("session_status");
-  expect(observations[0].data).toEqual({
-    status_type: "error",
-    attempt: 2,
-    message: "provider timeout",
-  });
-});
-
-test("skips empty reasoning and retry parts", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-11",
-    part: { type: "reasoning", sessionID: "session-11", messageID: "msg-1", text: "" },
-  } });
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-11",
-    part: { type: "retry", sessionID: "session-11", messageID: "msg-2", attempt: 2 },
-  } });
-
-  expect(requests.filter((request) => request.url.endsWith("/agentmemory/observe"))).toEqual([]);
-});
-
-test("keeps reasoning and retry parts with content", async () => {
-  const requests: Array<{ url: string; body: any }> = [];
-  globalThis.fetch = (async (url, init) => {
-    requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: 200 });
-  }) as typeof fetch;
-  const plugin = await setup();
-
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-12",
-    part: { type: "reasoning", sessionID: "session-12", messageID: "msg-1", text: "  root cause hypothesis  " },
-  } });
-  await plugin.emit({ type: "message.part.updated", properties: {
-    sessionID: "session-12",
-    part: { type: "retry", sessionID: "session-12", messageID: "msg-2", attempt: 2, error: "  timeout  " },
-  } });
-
-  const observations = requests
-    .filter((request) => request.url.endsWith("/agentmemory/observe"))
-    .map((request) => request.body);
-  expect(observations).toHaveLength(2);
-  expect(observations[0].hookType).toBe("reasoning");
-  expect(observations[0].data.text).toBe("root cause hypothesis");
-  expect(observations[1].hookType).toBe("retry_attempt");
-  expect(observations[1].data.error).toBe("timeout");
+test("uses successful todo and edit results, and changed files from the final step", async () => {
+  const { emit, after, observations } = await capture();
+  const sessionID = "s";
+  const base = { sessionID, status: "completed" };
+  await after({ ...base, id: "todo", tool: "todowrite", input: { todos: [{ content: "verify", status: "completed" }] }, result: {} });
+  await after({ ...base, id: "edit", tool: "edit", input: {}, result: { metadata: { files: [{ file: "a.ts", additions: 2, deletions: 1 }] } } });
+  await emit({ type: "session.step.ended", data: { sessionID, assistantMessageID: "a", files: ["a.ts"], snapshot: "snap" } });
+  expect(observations.map((o) => o.hookType)).toEqual(["post_tool_use", "task_completed", "post_tool_use", "session_diff", "patch_applied"]);
+  expect(observations[1].data.completed).toEqual([{ content: "verify" }]);
+  expect(observations[3].data).toMatchObject({ files: ["a.ts"], additions: 2, deletions: 1 });
+  expect(observations[4].data).toEqual({ messageID: "a", files: ["a.ts"], hash: "snap" });
 });
 
 test("redacts nested compound secret keys without changing correlation IDs or source records", () => {
@@ -613,20 +381,14 @@ test("redacts prompt, tool input/output and nested metadata on the actual outbou
     `Bearer ${"prompt-long-secret-".repeat(1000)}`,
   ].join("\n");
   await plugin.prompt("session-redaction", prompt);
-  await plugin.emit({ type: "message.part.updated", properties: {
-    part: {
-      type: "tool",
-      sessionID: "session-redaction",
-      callID: "call-redaction",
-      tool: "read",
-      state: {
-        status: "completed",
-        input: { filePath: "safe.ts", connection: { serviceApiKey: "input-key-value" } },
-        output: `Bearer ${"output-secret-".repeat(1000)}`,
-        metadata: { nested: [{ clientSecret: "metadata-secret-value", detail: "Bearer metadata-bearer-value" }] },
-      },
+  await plugin.after({
+    sessionID: "session-redaction", id: "call-redaction", tool: "read", status: "completed",
+    input: { filePath: "safe.ts", connection: { serviceApiKey: "input-key-value" } },
+    result: {
+      content: [{ type: "text", text: `Bearer ${"output-secret-".repeat(1000)}` }],
+      metadata: { nested: [{ clientSecret: "metadata-secret-value", detail: "Bearer metadata-bearer-value" }] },
     },
-  } });
+  });
   const observations = requests.filter((request) => request.url.endsWith("/observe")).map((request) => request.body);
   expect(observations).toHaveLength(2);
   expect(observations[0]).toMatchObject({ sessionId: "session-redaction", hookType: "prompt_submit" });
@@ -650,27 +412,31 @@ test("preserves protocol IDs only at their owning payload roots, not nested meta
   }) as typeof fetch;
   const plugin = await setup();
   const sessionID = "Bearer session-protocol-id";
-  await plugin.emit({ type: "message.part.updated", properties: { part: {
-    type: "tool", sessionID, callID: "Bearer call-protocol-id", tool: "read",
-    state: { status: "completed", input: {}, output: "safe output", metadata: {
+  await plugin.after({
+    sessionID, id: "Bearer call-protocol-id", tool: "read", status: "completed", input: {},
+    result: { content: "safe output", metadata: {
       call_id: "Bearer nested-call-secret", sessionId: "Bearer nested-session-secret",
     } },
-  } } });
-  await plugin.emit({ type: "message.updated", properties: { info: {
-    id: "Bearer message-protocol-id", sessionID, role: "assistant",
-    parentID: "Bearer parent-protocol-id", modelID: "Bearer model-protocol-id",
-    providerID: "Bearer provider-protocol-id", error: { message: "fixture error" },
-  } } });
-  await plugin.emit({ type: "message.part.updated", properties: { part: {
-    type: "subtask", id: "Bearer subtask-protocol-id", sessionID, prompt: "safe prompt",
-  } } });
-  await plugin.emit({ type: "permission.asked", properties: {
-    id: "Bearer permission-protocol-id", sessionID, permission: "read", patterns: ["safe.ts"], callID: "Bearer permission-call-id",
+  });
+  const assistantMessageID = "Bearer message-protocol-id";
+  await plugin.emit({ type: "session.inbox.delivered", data: { sessionID, inboxID: "Bearer parent-protocol-id" } });
+  await plugin.emit({ type: "session.step.started", data: {
+    assistantMessageID, sessionID, agent: "build", started: 10,
+    model: { id: "Bearer model-protocol-id", providerID: "Bearer provider-protocol-id" },
   } });
-  await plugin.emit({ type: "permission.replied", properties: {
+  await plugin.emit({ type: "session.step.failed", created: 20, data: {
+    sessionID, assistantMessageID, error: { type: "failure", message: "fixture error" },
+  } });
+  await plugin.after({ sessionID, id: "Bearer subtask-protocol-id", tool: "subagent", status: "completed",
+    input: { prompt: "safe prompt", agent: "general" }, result: { content: "started" } });
+  await plugin.emit({ type: "permission.asked", data: {
+    id: "Bearer permission-protocol-id", sessionID, action: "read", resources: ["safe.ts"],
+    source: { type: "tool", id: "Bearer permission-call-id", messageID: assistantMessageID },
+  } });
+  await plugin.emit({ type: "permission.replied", data: {
     requestID: "Bearer permission-protocol-id", sessionID, reply: "once",
   } });
-  expect(observations).toHaveLength(5);
+  expect(observations).toHaveLength(6);
   expect(observations.every((observation) => observation.sessionId === sessionID)).toBe(true);
   expect(observations.find((observation) => observation.hookType === "post_tool_use").data.call_id).toBe("Bearer call-protocol-id");
   expect(observations.find((observation) => observation.hookType === "assistant_message").data).toMatchObject({
@@ -743,9 +509,9 @@ test("preserves the parent session identity on session start while redacting its
     return Response.json({});
   }) as typeof fetch;
   const plugin = await setup();
-  await plugin.emit({ type: "session.created", properties: { info: {
-    id: "Bearer child-session-id", parentID: "Bearer parent-session-id", title: "Bearer title-secret",
-  } } });
+  await plugin.emit({ type: "session.created", data: {
+    sessionID: "Bearer child-session-id", parentID: "Bearer parent-session-id", title: "Bearer title-secret", location: { directory: process.cwd() },
+  } });
   expect(starts).toHaveLength(1);
   expect(starts[0]).toMatchObject({ sessionId: "Bearer child-session-id", parentID: "Bearer parent-session-id" });
   expect(starts[0].title).not.toContain("title-secret");
@@ -774,7 +540,7 @@ test("attaches instructions and cached start context to every model call without
     return Response.json(String(url).endsWith("/session/start") ? { context: "cached start context" } : {});
   }) as typeof fetch;
   const plugin = await setup();
-  await plugin.emit({ type: "session.created", properties: { info: { id: "session-cached" } } });
+  await plugin.emit({ type: "session.created", data: { sessionID: "session-cached", location: { directory: process.cwd() } } });
   await plugin.prompt("session-cached", "first admitted prompt");
   for (let i = 0; i < 3; i++) {
     const system = await plugin.modelContext("session-cached");
@@ -866,8 +632,8 @@ test("enrichment carries each session's current project rather than the last act
     return Response.json({ context: "fixture context" });
   }) as typeof fetch;
   const plugin = await setup();
-  await plugin.emit({ type: "session.created", properties: { info: { id: "session-alpha", directory: "/capture-project-alpha" } } });
-  await plugin.emit({ type: "session.created", properties: { info: { id: "session-beta", directory: "/capture-project-beta" } } });
+  await plugin.emit({ type: "session.created", data: { sessionID: "session-alpha", location: { directory: "/capture-project-alpha" } } });
+  await plugin.emit({ type: "session.created", data: { sessionID: "session-beta", location: { directory: "/capture-project-beta" } } });
   const before = plugin.toolHooks.get("execute.before");
   expect(before).toBeDefined();
   for (const sessionID of ["session-alpha", "session-beta"]) {

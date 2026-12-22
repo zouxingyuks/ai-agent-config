@@ -1,75 +1,66 @@
 import { Plugin } from "@opencode/plugin";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open } from "node:fs/promises";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { PermissionAuditRpc } from "./rpc";
 
-function projectRoot(directory: string): string {
+const run = promisify(execFile);
+
+async function projectRoot(directory: string): Promise<string> {
   try {
-    return (
-      execFileSync("git", ["rev-parse", "--show-toplevel"], {
-        cwd: directory,
-        stdio: ["ignore", "pipe", "ignore"],
-        encoding: "utf8",
-      }).trim() || directory
-    );
+    const { stdout } = await run("git", ["rev-parse", "--show-toplevel"], {
+      cwd: directory,
+    });
+    return stdout.trim() || directory;
   } catch {
     return directory;
   }
 }
 
-function locationDirectory(value: unknown): string {
-  if (typeof value === "string" && value.length > 0) return value;
-  if (!value || typeof value !== "object") return "";
-  const record = value as Record<string, unknown>;
-  for (const key of ["path", "directory", "cwd"]) {
-    if (typeof record[key] === "string" && record[key])
-      return record[key] as string;
-  }
-  return "";
-}
-
 export const PermissionAuditPlugin = Plugin.define({
   id: "permission-audit",
   async setup(ctx) {
-    const client = (ctx as any).client ?? ctx;
-    const worktree =
-      locationDirectory((ctx as any).worktree) ||
-      locationDirectory((ctx as any).location?.directory);
-    const directory =
-      locationDirectory((ctx as any).directory) ||
-      locationDirectory((ctx as any).location?.directory);
+    const audit = await ctx.rpc.register(PermissionAuditRpc, {}).catch(() => {
+      console.error("[permission-audit] Cannot register write failure notifications");
+    });
     const logDirectory = join(
       process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
       "opencode",
       "permission-audit",
     );
-    const defaultRoot = projectRoot(worktree || directory);
-    const sessionRoots = new Map<string, string>();
+    const defaultRoot =
+      ctx.location.project?.directory ?? (await projectRoot(ctx.location.directory));
+    const sessionRoots = new Map<string, { directory: string; root: string }>();
     let lastWarning = "";
+
+    async function rootFor(sessionID: string, directory?: string) {
+      const cached = sessionRoots.get(sessionID);
+      if (!directory || directory === cached?.directory)
+        return cached?.root ?? defaultRoot;
+      const root = directory === ctx.location.directory
+        ? defaultRoot
+        : await projectRoot(directory);
+      sessionRoots.set(sessionID, { directory, root });
+      return root;
+    }
 
     async function reportFailure(error: unknown): Promise<void> {
       const code =
         typeof error === "object" && error !== null && "code" in error
           ? String(error.code)
           : "unknown";
-      const message = `Cannot write permission audit log (${code}); permission request was not recorded`;
-      try {
-        const result = await client.app.log({
-          body: { service: "permission-audit", level: "error", message },
-        });
-        if (result.error) console.error(`[permission-audit] ${message}`);
-      } catch {
-        console.error(`[permission-audit] ${message}`);
-      }
+      const message = `Cannot write permission audit log (${code}); permission event was not recorded`;
+      console.error(`[permission-audit] ${message}`);
       if (lastWarning === code) return;
       lastWarning = code;
       try {
-        await client.tui.showToast({
-          body: { title: "Permission audit", message, variant: "error" },
-        });
-      } catch {}
+        await audit?.events.emit("writeFailed", { message });
+      } catch {
+        // A failed notification must not stop the audit subscription.
+      }
     }
 
     async function record(entry: Record<string, unknown>): Promise<void> {
@@ -100,73 +91,71 @@ export const PermissionAuditPlugin = Plugin.define({
         }
         lastWarning = "";
       } catch (error) {
-        await reportFailure(error);
+        void reportFailure(error);
       }
     }
 
     const controller = new AbortController();
     void (async () => {
-      for await (const event of client.event.subscribe({
+      for await (const event of ctx.event.subscribe({
+        types: [
+          "session.created",
+          "session.moved",
+          "session.deleted",
+          "permission.asked",
+          "permission.replied",
+        ],
         signal: controller.signal,
       })) {
-        const record = (event ?? {}) as {
-          type?: string;
-          properties?: Record<string, unknown>;
-        };
-        const type = record.type;
-        const properties = record.properties ?? {};
-        if (type === "session.created") {
-          const info = properties.info as
-            { id?: string; directory?: string } | undefined;
-          if (info?.id && info.directory)
-            sessionRoots.set(info.id, projectRoot(info.directory));
+        const sessionID = event.data?.sessionID;
+        if (typeof sessionID !== "string") continue;
+        if (event.type === "session.deleted") {
+          sessionRoots.delete(sessionID);
           continue;
         }
-        if (type === "session.deleted") {
-          const info = properties.info as { id?: string } | undefined;
-          if (info?.id) sessionRoots.delete(info.id);
+        if (event.type === "session.created" || event.type === "session.moved") {
+          await rootFor(sessionID, event.data.location?.directory);
           continue;
         }
-        if (type !== "permission.asked" && type !== "permission.replied")
-          continue;
-
-        const sessionID = properties.sessionID;
-        const root =
-          typeof sessionID === "string"
-            ? sessionRoots.get(sessionID) || defaultRoot
-            : defaultRoot;
-        if (type === "permission.asked") {
+        // A resumed session can predate this subscription.
+        const directory = event.location?.directory;
+        if (event.type === "permission.asked") {
+          const { id, action, resources } = event.data;
           if (
-            typeof properties.id !== "string" ||
-            typeof properties.permission !== "string" ||
-            !Array.isArray(properties.patterns) ||
-            !properties.patterns.every((pattern) => typeof pattern === "string")
+            typeof id !== "string" ||
+            typeof action !== "string" ||
+            !Array.isArray(resources) ||
+            !resources.every((pattern) => typeof pattern === "string")
           )
             continue;
           await record({
             event: "request",
-            requestId: properties.id,
-            projectRoot: root,
-            permission: properties.permission,
-            patterns: properties.patterns,
+            requestId: id,
+            projectRoot: await rootFor(sessionID, directory),
+            permission: action,
+            patterns: resources,
           });
-          continue;
+        } else if (event.type === "permission.replied") {
+          const { requestID, reply } = event.data;
+          if (typeof requestID !== "string" || typeof reply !== "string")
+            continue;
+          await record({
+            event: "reply",
+            requestId: requestID,
+            projectRoot: await rootFor(sessionID, directory),
+            reply,
+          });
         }
-        if (
-          typeof properties.requestID !== "string" ||
-          typeof properties.reply !== "string"
-        )
-          continue;
-        await record({
-          event: "reply",
-          requestId: properties.requestID,
-          projectRoot: root,
-          reply: properties.reply,
-        });
       }
-    })();
+    })().catch(() => {
+      if (!controller.signal.aborted)
+        console.error("[permission-audit] Event subscription failed");
+    });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      sessionRoots.clear();
+    };
   },
 });
 

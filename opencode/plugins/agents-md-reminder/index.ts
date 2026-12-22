@@ -10,117 +10,103 @@ const REMINDER =
 
 type SessionState = {
   callsSinceReminder: number;
-  compactionInProgress: boolean;
-  remindAfterCompaction: boolean;
+  compaction: "idle" | "pending" | "ended";
   missingRuleLogged: boolean;
 };
 
-function sessionIdFrom(input: { sessionID?: unknown }, activeSessionID: string): string {
-  return typeof input.sessionID === "string" && input.sessionID ? input.sessionID : activeSessionID;
+function log(sessionID: string, message: string) {
+  try {
+    console.warn(`[agents-md-reminder] ${sessionID}: ${message}`);
+  } catch (error) {
+    console.error("[agents-md-reminder] Failed to log reminder", error);
+  }
 }
 
 export const AgentsMDReminderPlugin = Plugin.define({
   id: "agents-md-reminder",
   async setup(ctx) {
-  const client = (ctx as any).client ?? ctx;
-  const sessions = new Map<string, SessionState>();
-  let activeSessionID = "";
-  const hasGlobalAgents = existsSync(GLOBAL_AGENTS_PATH);
+    const sessions = new Map<string, SessionState>();
+    const hasGlobalAgents = existsSync(GLOBAL_AGENTS_PATH);
 
-  async function log(sessionID: string, trigger: string, callsSinceReminder: number, skipped = false): Promise<void> {
-    try {
-      await client.app.log({
-        body: {
-          service: "agents-md-reminder",
-          level: skipped ? "info" : "debug",
-          message: skipped ? "Skipped reminder: global AGENTS.md was not found" : "Injected AGENTS.md reminder",
-          sessionID,
-          trigger,
-          callsSinceReminder,
-        },
-      });
-    } catch {}
-  }
-
-  const controller = new AbortController();
-  void (async () => {
-    for await (const event of client.event.subscribe({ signal: controller.signal })) {
-      const properties = (event as { properties?: Record<string, unknown> }).properties ?? {};
-      if (event.type === "session.created") {
-        const info = properties.info as Record<string, unknown> | undefined;
-        const sessionID = typeof info?.id === "string" ? info.id : "";
-        if (sessionID) {
-          activeSessionID = sessionID;
-          sessions.set(sessionID, { callsSinceReminder: 0, compactionInProgress: false, remindAfterCompaction: false, missingRuleLogged: false });
-        }
-        continue;
-      }
-
-      if (event.type === "session.compacted") {
-        const sessionID = typeof properties.sessionID === "string" ? properties.sessionID : activeSessionID;
-        if (!sessionID) continue;
-        const state = sessions.get(sessionID) ?? { callsSinceReminder: 0, compactionInProgress: false, remindAfterCompaction: false, missingRuleLogged: false };
-        state.compactionInProgress = false;
-        state.remindAfterCompaction = true;
+    function getState(sessionID: string): SessionState {
+      let state = sessions.get(sessionID);
+      if (!state) {
+        state = {
+          callsSinceReminder: 0,
+          compaction: "idle",
+          missingRuleLogged: false,
+        };
         sessions.set(sessionID, state);
-        continue;
       }
-
-      if (event.type === "session.deleted") {
-        const info = properties.info as Record<string, unknown> | undefined;
-        const sessionID = typeof info?.id === "string" ? info.id : properties.sessionID;
-        if (typeof sessionID === "string") sessions.delete(sessionID);
-      }
+      return state;
     }
-  })();
 
-  await client.session.hook("context", async (event: any) => {
-      if (!Array.isArray(event.system)) return;
-      const sessionID = sessionIdFrom(event, activeSessionID);
-      if (!sessionID) return;
-
-      const state = sessions.get(sessionID) ?? { callsSinceReminder: 0, compactionInProgress: false, remindAfterCompaction: false, missingRuleLogged: false };
-      if (state.compactionInProgress) {
-        state.compactionInProgress = false;
-        sessions.set(sessionID, state);
-        return;
+    const controller = new AbortController();
+    void (async () => {
+      for await (const event of ctx.event.subscribe({
+        types: [
+          "session.compaction.started",
+          "session.compaction.ended",
+          "session.compaction.failed",
+          "session.deleted",
+        ],
+        signal: controller.signal,
+      })) {
+        const { sessionID } = event.data;
+        switch (event.type) {
+          case "session.deleted":
+            sessions.delete(sessionID);
+            break;
+          case "session.compaction.started":
+            getState(sessionID).compaction = "pending";
+            break;
+          case "session.compaction.ended":
+            getState(sessionID).compaction = "ended";
+            break;
+          case "session.compaction.failed":
+            getState(sessionID).compaction = "idle";
+            break;
+        }
       }
-      const afterCompaction = state.remindAfterCompaction;
-      state.remindAfterCompaction = false;
+    })().catch((error) => {
+      if (!controller.signal.aborted) {
+        console.error("[agents-md-reminder] Event subscription failed", error);
+      }
+    });
 
+    // V2 routes summary requests to the separate compaction hook.
+    await ctx.session.hook("context", async ({ sessionID, system }) => {
+      const state = getState(sessionID);
       if (!hasGlobalAgents) {
         if (!state.missingRuleLogged) {
           state.missingRuleLogged = true;
-          await log(sessionID, "global_rule_missing", state.callsSinceReminder, true);
+          log(sessionID, "Skipped reminder: global AGENTS.md was not found");
         }
-        sessions.set(sessionID, state);
         return;
       }
 
-      state.callsSinceReminder += 1;
-      const periodic = state.callsSinceReminder >= REMINDER_INTERVAL;
-
-      if (!afterCompaction && !periodic) {
-        sessions.set(sessionID, state);
+      // V2 can start the next context before delivering the queued ended event.
+      // Yield once, without blocking a primary request on background compaction.
+      if (state.compaction === "pending") {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      state.callsSinceReminder++;
+      const afterCompaction = state.compaction === "ended";
+      if (!afterCompaction && state.callsSinceReminder < REMINDER_INTERVAL) {
         return;
       }
 
-      event.system.push({ type: "text", text: `[AGENTS.md reminder]\n${REMINDER}` });
+      system.push({ type: "text", text: `[AGENTS.md reminder]\n${REMINDER}` });
       const trigger = afterCompaction ? "after_compaction" : "periodic";
+      if (afterCompaction) state.compaction = "idle";
       state.callsSinceReminder = 0;
-      sessions.set(sessionID, state);
-      await log(sessionID, trigger, 0);
-  });
+      log(sessionID, `Injected AGENTS.md reminder trigger=${trigger}`);
+    });
 
-  await client.session.hook("compaction", async (event: any) => {
-      const sessionID = sessionIdFrom(event, activeSessionID);
-      if (!sessionID) return;
-      const state = sessions.get(sessionID) ?? { callsSinceReminder: 0, compactionInProgress: false, remindAfterCompaction: false, missingRuleLogged: false };
-      state.compactionInProgress = true;
-      sessions.set(sessionID, state);
-  });
-
-  return () => controller.abort();
+    return () => {
+      controller.abort();
+      sessions.clear();
+    };
   },
 });
 

@@ -1,6 +1,9 @@
 [settings]
 minimum_release_age = "7d"
 
+[settings.self_update]
+auto = true
+
 [tools]
 # Language runtimes used by agents and project scripts.
 python = ["3.9", "3.10", "3.12"]
@@ -51,7 +54,7 @@ helm = "latest"
 "npm:defuddle" = "latest"
 
 
-opencode = "2.6.6"
+opencode = "2.6.7"
 "go:github.com/grafana/gcx/cmd/gcx" = "latest"
 "go:github.com/tailscale/aperture-cli/cmd/aperture" = "v0.1.0"
 

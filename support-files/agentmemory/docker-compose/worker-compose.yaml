@@ -1,4 +1,4 @@
-# Based on agentmemory v0.9.31 deploy/runtime/worker-compose.yaml.
+# Local override of deploy/runtime/worker-compose.yaml: state readiness, heap and environment allowlist.
 namespace: agentmemory
 startup_timeout: 300s
 stop_timeout: 20s
@@ -74,6 +74,7 @@ containers:
         echo "state::get did not become ready" >&2; exit 1'
       run: node /opt/agentmemory/dist/index.mjs
     environment:
+      NODE_OPTIONS: "--max-old-space-size=${AGENTMEMORY_WORKER_HEAP_MIB}"
       HOME: /data/home
       AGENTMEMORY_DATA_DIR: /data
       III_ENGINE_URL: ws://127.0.0.1:49134
@@ -112,6 +113,8 @@ containers:
       AGENTMEMORY_SLOTS: "${AGENTMEMORY_SLOTS:-}"
       AGENTMEMORY_REFLECT: "${AGENTMEMORY_REFLECT:-}"
       AGENTMEMORY_DROP_STALE_INDEX: "${AGENTMEMORY_DROP_STALE_INDEX:-}"
+      AGENTMEMORY_VECTOR_BACKFILL: "${AGENTMEMORY_VECTOR_BACKFILL:-}"
+      AGENTMEMORY_VECTOR_BACKFILL_MAX: "${AGENTMEMORY_VECTOR_BACKFILL_MAX:-}"
       AGENTMEMORY_IMAGE_EMBEDDINGS: "${AGENTMEMORY_IMAGE_EMBEDDINGS:-}"
       AGENTMEMORY_TOOLS: "${AGENTMEMORY_TOOLS:-all}"
       AGENTMEMORY_EXPORT_ROOT: "${AGENTMEMORY_EXPORT_ROOT:-}"

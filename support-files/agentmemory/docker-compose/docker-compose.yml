@@ -1,22 +1,16 @@
 services:
   agentmemory:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        AGENTMEMORY_VERSION: "0.9.33"
-        III_VERSION: "0.25.1"
-        STATE_VERSION: "0.22.22"
-        HTTP_VERSION: "0.22.8"
+    image: ghumarerohit/agentmemory:0.9.40@sha256:c73694c9eed44a38bf475d0e97f58329b38a93020edb52141240c4d16d9ef900
     container_name: agentmemory
     restart: unless-stopped
     stop_grace_period: 30s
     mem_reservation: 256m
-    mem_limit: 8g
+    mem_limit: ${AGENTMEMORY_MEMORY_LIMIT:-8g}
     ports:
       - "0.0.0.0:3111:3111"
       - "127.0.0.1:3113:3113"
     environment:
+      AGENTMEMORY_WORKER_HEAP_MIB: ${AGENTMEMORY_WORKER_HEAP_MIB:-2048}
       AGENTMEMORY_LLM_PROVIDER: ${AGENTMEMORY_LLM_PROVIDER:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://127.0.0.1:8090/v1}
@@ -45,6 +39,8 @@ services:
       AGENTMEMORY_SLOTS: ${AGENTMEMORY_SLOTS:-false}
       AGENTMEMORY_REFLECT: ${AGENTMEMORY_REFLECT:-}
       AGENTMEMORY_DROP_STALE_INDEX: ${AGENTMEMORY_DROP_STALE_INDEX:-}
+      AGENTMEMORY_VECTOR_BACKFILL: ${AGENTMEMORY_VECTOR_BACKFILL:-}
+      AGENTMEMORY_VECTOR_BACKFILL_MAX: ${AGENTMEMORY_VECTOR_BACKFILL_MAX:-500}
       AGENTMEMORY_IMAGE_EMBEDDINGS: ${AGENTMEMORY_IMAGE_EMBEDDINGS:-}
       AGENTMEMORY_TOOLS: ${AGENTMEMORY_TOOLS:-all}
       AGENTMEMORY_DATA_DIR: ${AGENTMEMORY_DATA_DIR:-/data}
@@ -60,6 +56,12 @@ services:
       VIEWER_ALLOWED_HOSTS: ${VIEWER_ALLOWED_HOSTS:-localhost:3113,127.0.0.1:3113}
     volumes:
       - agentmemory-data:/data
+      - type: bind
+        source: ./worker-compose.yaml
+        target: /opt/agentmemory/worker-compose.yaml
+        read_only: true
+        bind:
+          create_host_path: false
     logging:
       driver: json-file
       options:

@@ -4,11 +4,8 @@
 
 ## 文件
 
-- `docker-compose.yml`: 构建并运行 `agentmemory`。
-- `Dockerfile`: 分离 npm 依赖安装与运行阶段，固定 `@agentmemory/agentmemory` 0.9.33、iii 0.25.1、state 0.22.22 和 http 0.22.8。
-- `entrypoint.sh`: 准备持久化存储、迁移旧凭据，并通过 iii Worker Compose 启动服务。
-- `worker-compose.yaml`: 定义 state、http 和 agentmemory worker，启动应用前探测 `state::get` 是否可用，并显式转发本 Compose stack 的环境变量。
-- `iii.worker.yaml`: agentmemory worker 的启动声明。
+- `docker-compose.yml`: 使用 [AgentMemory 官方镜像](https://agent-memory.dev/docs/recipes/docker) `ghumarerohit/agentmemory:0.9.40`，固定镜像摘要。镜像提供入口脚本、iii 和 Worker 启动声明。
+- `worker-compose.yaml`: 只读挂载到 `/opt/agentmemory/worker-compose.yaml`，完整替换镜像内的同名文件。保留启动前的 `state::get` 探测、应用堆限制和环境变量白名单。升级镜像时对照[上游配置](https://github.com/rohitg00/agentmemory/blob/v0.9.40/deploy/runtime/worker-compose.yaml)检查差异。
 - `.env.example`: 环境变量模板。复制为 `.env` 后填写本机值，不要提交 `.env`。
 
 ## 端口
@@ -22,11 +19,13 @@ Compose 文件把容器内 viewer 的监听地址固定为 `0.0.0.0`，这样 Do
 
 ## 快速开始
 
+模板默认使用 OpenAI 兼容的 embedding 服务。启动前在 `.env` 中填写容器可访问的 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`，否则默认配置会因缺少密钥而启动失败。
+
 ```bash
 cd support-files/agentmemory/docker-compose
 cp .env.example .env
 $EDITOR .env
-docker compose up -d --build
+docker compose up -d
 ```
 
 服务启动成功后读取生成的 bearer secret（不要分享或写入日志）：
@@ -49,24 +48,50 @@ curl -fsS http://127.0.0.1:3111/agentmemory/livez
 http://127.0.0.1:3113
 ```
 
-## 从 0.9.30 升级
+## 内存配置
 
-新版使用 [官方 Worker Compose 运行方式](https://agent-memory.dev/docs/deployment.md#docker)，不再生成或加载旧 `iii-config.yaml`，也不再使用 3112 端口。保持当前 Compose project 名称及 `agentmemory-data` 数据卷不变。
+`AGENTMEMORY_WORKER_HEAP_MIB` 是应用 Worker 的 Node.js 老生代上限，默认 `2048` MiB。静态 Worker Compose 通过 `NODE_OPTIONS` 将其应用到该进程。`AGENTMEMORY_MEMORY_LIMIT` 是本模板的容器总内存上限，默认 `8g`，还要容纳 state、http、iii 和堆外内存。需要更大堆时，在部署目录的 `.env` 中同时调整，例如：
 
-先构建镜像，再停止旧实例、离线备份完整数据卷，最后启动新版：
+```dotenv
+AGENTMEMORY_WORKER_HEAP_MIB=8192
+AGENTMEMORY_MEMORY_LIMIT=16g
+```
+
+## 历史向量补全
+
+默认不扫描全库补全向量。设置 `AGENTMEMORY_VECTOR_BACKFILL=all` 后，`0.9.40` 每次启动 Worker 都会将缺少向量的历史内容发送给配置的 embedding 服务，可能产生费用。`AGENTMEMORY_VECTOR_BACKFILL_MAX` 限制每次全库补全的文档数，默认 `500`。
+
+试跑后检查 `/agentmemory/status` 的 `index.vectorBackfillState`、`index.vectorBackfillReason` 和 `index.pendingVectorBackfill`。如果达到本次上限，状态可能为 `paused`。结束补全时移除 `all` 并重新创建容器；仅修改 `.env` 或重启原容器不会清除已注入的环境变量。
+
+## 从 0.9.33 自构建镜像升级
+
+在原部署目录操作。先另存旧配置（包括 `.env` 和构建文件），保留旧镜像，再同步新版 `docker-compose.yml` 和 `worker-compose.yaml`。沿用原 Compose project 名称、`agentmemory-data` 卷及凭据，不要用 `.env.example` 覆盖 `.env`。
+
+预拉镜像，暂停客户端写入，停机后备份完整数据卷。备份含凭据和全部记忆，应私密保存。以下任一步失败都应停止升级：
 
 ```bash
-docker compose build
-docker compose stop agentmemory
-mkdir -p backups
-chmod 700 backups
-docker compose run --rm --no-deps --entrypoint tar agentmemory -C /data -czf - . > "backups/agentmemory-$(date +%Y%m%d-%H%M%S).tar.gz"
-docker compose up -d
+(
+  set -eu
+  umask 077
+  docker compose pull agentmemory
+  mkdir -p backups
+  backup="backups/agentmemory-$(date +%Y%m%d-%H%M%S).tar.gz"
+  docker compose stop agentmemory
+  docker compose run --rm -T --no-deps --entrypoint tar agentmemory -C /data -czf - . > "$backup"
+  tar -tzf "$backup" > /dev/null
+  tar -tzf "$backup" ./state_store.db ./secret > /dev/null
+)
+```
+
+确认备份成功后，再启动新版并检查服务：
+
+```bash
+docker compose up -d agentmemory
 docker compose ps
 curl -fsS http://127.0.0.1:3111/agentmemory/livez
 ```
 
-确认备份命令成功后再启动新版。备份包含凭据及全部记忆，应私密保存。不要执行 `docker compose down -v`，不要让两个实例同时访问同一数据卷。
+不要执行 `docker compose down -v`，不要让两个实例同时访问同一数据卷。用原凭据请求 `/agentmemory/status`，核对 `service.version`、`health.memory.heapLimit`（字节）、`provider.embeddings`、`index.vectorDocuments` 与 Capture 状态，确认应用 Worker 持续运行。若保留 `AGENTMEMORY_DROP_STALE_INDEX=true`，维度不匹配时可能丢弃原向量，启动前务必核对模型和维度。旧图索引若已暂停，不会自动迁移；按[图索引迁移说明](https://github.com/rohitg00/agentmemory/blob/v0.9.40/docs/reliability/graph-index-migration.md)另约维护窗口。
 
 - `/data/state_store.db` 原位保留，索引、快照等目录也留在原卷中。
 - 若 `/data/secret` 尚不存在，入口会把旧 `/data/.hmac` 复制为 `/data/secret` 并设置 `0600` 权限；保留旧文件及原 secret，现有客户端无需换密钥。
@@ -87,11 +112,13 @@ export AGENTMEMORY_SECRET='<value from /data/secret>'
 
 如果 agent 运行在另一台机器上，通过 HTTPS 反向代理连接此服务，或使用 SSH 隧道；不要在不可信网络中通过明文 HTTP 发送 bearer secret。
 
+将客户端的 stdio 命令与服务端版本对齐为 `npx -y @agentmemory/mcp@0.9.40`，重新连接后用 `memory_sessions` 和已知历史记忆验证。仅看到工具列表不代表连到了原服务。本地降级文件 `~/.agentmemory/standalone.json` 不会自动合并到服务端。
+
 这些变量属于本机 CLI/MCP shim 或 agent 进程，不属于服务容器配置，所以不放进 `.env.example`。需要诊断 agent 侧连接时，可在 agent 进程环境中临时设置 `AGENTMEMORY_DEBUG=1`、`AGENTMEMORY_FORCE_PROXY=1` 或 `AGENTMEMORY_PROBE_TIMEOUT_MS=2000`。
 
 ## Embedding、Rerank 和图抽取
 
-embedding 模型和维度是本机运维选择，不应在 `docker-compose.yml` 里隐式写死默认值。使用 OpenAI-compatible embedding endpoint 时，在 `.env` 中显式设置，例如 `.env.example` 当前给出的本地默认值：
+使用 OpenAI-compatible embedding endpoint 时，在 `.env` 中显式设置模型和维度。以下是 `docker-compose.yml` 的默认值：
 
 ```text
 EMBEDDING_PROVIDER=openai

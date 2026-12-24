@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -84,9 +85,22 @@ function canSend(): boolean {
   return false;
 }
 
+// Match AgentMemory's canonical JSON for observation identity, including nested metadata.
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object")
+    return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const fields = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+  return `{${fields.join(",")}}`;
+}
+
 // Redact content fields without changing protocol identities or routing scope.
 function requestBody(path: string, body: Record<string, unknown>): string {
-  const { sessionId, project, cwd, hookType, timestamp, ...content } = body;
+  const { sessionId, project, cwd, hookType, timestamp, identity, ...content } = body;
   const safe = redactRecord(content);
   if (path === "/session/start" && "parentID" in content)
     safe.parentID = content.parentID;
@@ -105,6 +119,19 @@ function requestBody(path: string, body: Record<string, unknown>): string {
     ]) {
       if (key in data) safeData[key] = data[key];
     }
+    if (identity) {
+      // Local timers and cached step details can be absent on redelivery.
+      const stable = { ...safeData };
+      delete stable.duration_ms;
+      if (hookType === "assistant_message") {
+        for (const key of ["parentID", "modelID", "providerID", "mode"])
+          delete stable[key];
+      }
+      const digest = createHash("sha256")
+        .update(canonicalJson([sessionId, hookType, identity, stable]))
+        .digest("hex");
+      safe.eventId = `evp_${digest.slice(0, 32)}`;
+    }
   }
   return JSON.stringify({
     ...safe,
@@ -116,29 +143,20 @@ function requestBody(path: string, body: Record<string, unknown>): string {
   });
 }
 
+// Keys are fixed endpoint paths. Never log URLs, exception text or payloads.
+const lastFailure = new Map<string, string>();
+function reportFailure(path: string, reason: string): null {
+  if (DEBUG || lastFailure.get(path) !== reason)
+    console.error(`[agentmemory] POST ${path} failed: ${reason}`);
+  lastFailure.set(path, reason);
+  return null;
+}
+
 async function post(
   path: string,
   body: Record<string, unknown>,
   timeoutMs = 5000,
-): Promise<void> {
-  if (!canSend()) return;
-  try {
-    await fetch(`${API}/agentmemory${path}`, {
-      method: "POST",
-      headers: authHeaders(),
-      body: requestBody(path, body),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (e) {
-    if (DEBUG)
-      console.error(`[agentmemory] POST ${path} failed:`, (e as Error).message);
-  }
-}
-
-async function postJson(
-  path: string,
-  body: Record<string, unknown>,
+  readJson = false,
 ): Promise<unknown | null> {
   if (!canSend()) return null;
   try {
@@ -147,24 +165,40 @@ async function postJson(
       headers: authHeaders(),
       body: requestBody(path, body),
       redirect: "error",
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    return res.ok ? await res.json() : null;
-  } catch (e) {
-    if (DEBUG)
-      console.error(`[agentmemory] POST ${path} failed:`, (e as Error).message);
-    return null;
+    if (!res.ok) return reportFailure(path, `HTTP ${res.status}`);
+    const result = readJson ? await res.json() : null;
+    lastFailure.delete(path);
+    return result;
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError")
+      return reportFailure(path, "timeout");
+    return reportFailure(path, "request failed");
   }
 }
 
+function postJson(path: string, body: Record<string, unknown>) {
+  return post(path, body, 5000, true);
+}
+
 async function observe(
+  source: { id?: string; eventID?: string; created?: number },
   sessionId: string,
   hookType: string,
   data: Record<string, unknown>,
 ): Promise<void> {
   if (endedSessions.has(sessionId)) return;
   const proj = projectFor(sessionId);
+  const hostId = source.id ?? source.eventID;
+  // Without host identity, leave deduplication to the server.
+  const identity = hostId
+    ? ["host", hostId]
+    : Number.isFinite(source.created)
+      ? ["time", source.created]
+      : undefined;
   await post("/observe", {
+    identity,
     hookType,
     sessionId,
     project: proj.name,
@@ -520,7 +554,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
             await post("/summarize", { sessionId: sid });
             break;
           case "session.execution.failed":
-            await observe(sid, "post_tool_failure", {
+            await observe(event, sid, "post_tool_failure", {
               tool_name: "session.error",
               tool_input: "",
               tool_output: safeSlice(event.data.error.message, 8000),
@@ -531,7 +565,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
             if (status.type !== "retry") break;
             const message = safeSlice(status.message, 2000).trim();
             if (message)
-              await observe(sid, "session_status", {
+              await observe(event, sid, "session_status", {
                 status_type: status.type,
                 attempt: status.attempt,
                 message,
@@ -558,7 +592,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
             if (start) steps.delete(sid);
             if (files?.length) {
               stashFiles(sid, files);
-              await observe(sid, "patch_applied", {
+              await observe(event, sid, "patch_applied", {
                 messageID,
                 hash: snapshot,
                 files,
@@ -566,7 +600,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
             }
             if (event.type === "session.step.ended") break;
             const { tokens, cost, finish, error } = event.data;
-            await observe(sid, "assistant_message", {
+            await observe(event, sid, "assistant_message", {
               messageID,
               parentID: parents.get(sid),
               modelID: start?.model.id,
@@ -589,7 +623,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
           case "session.reasoning.ended": {
             const text = safeSlice(event.data.text, 4000).trim();
             if (text)
-              await observe(sid, "reasoning", {
+              await observe(event, sid, "reasoning", {
                 messageID: event.data.assistantMessageID,
                 text,
               });
@@ -598,7 +632,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
           case "session.retry.scheduled": {
             const error = safeSlice(event.data.error.message, 2000).trim();
             if (error)
-              await observe(sid, "retry_attempt", {
+              await observe(event, sid, "retry_attempt", {
                 messageID: event.data.assistantMessageID,
                 attempt: event.data.attempt,
                 error,
@@ -614,7 +648,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
               toolCallId: source?.id ?? null,
             };
             permissionRequestMapFor(sid).set(id, request);
-            await observe(sid, "notification", {
+            await observe(event, sid, "notification", {
               notification_type: "permission_prompt",
               permission: action,
               patterns: resources,
@@ -629,7 +663,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
             const request = permissionRequests.get(sid)?.get(requestID);
             if (!request) break;
             permissionRequests.get(sid)?.delete(requestID);
-            await observe(sid, "permission_replied", {
+            await observe(event, sid, "permission_replied", {
               permission_id: requestID,
               response: reply,
               permission: request.permission,
@@ -647,7 +681,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
         console.error("[agentmemory] Event subscription failed");
     });
 
-    await ctx.session.hook("prompt", async ({ sessionID: sid, prompt }) => {
+    await ctx.session.hook("prompt", async ({ sessionID: sid, prompt, messageID }) => {
       if (endedSessions.has(sid)) return;
       await ensureSession(sid);
       if (!pendingStartContexts.delete(sid)) startContextCache.delete(sid);
@@ -655,7 +689,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
         .map((file) => (file.uri.startsWith("data:") ? file.name : file.uri))
         .filter((file): file is string => !!file);
       stashFiles(sid, files);
-      await observe(sid, "prompt_submit", {
+      await observe({ id: messageID }, sid, "prompt_submit", {
         agent: null,
         model: null,
         variant: null,
@@ -694,7 +728,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
         duration_ms: start == null ? null : Date.now() - start,
       };
       if (event.status === "error") {
-        await observe(sid, "post_tool_failure", {
+        await observe(event, sid, "post_tool_failure", {
           ...common,
           tool_output: safeSlice(event.error.message, 8000),
         });
@@ -709,7 +743,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
               .map((part) => (part.type === "text" ? part.text : ""))
               .join("\n");
       if (hasEmptyMemorySearchResult(tool, output ?? text)) return;
-      await observe(sid, "post_tool_use", {
+      await observe(event, sid, "post_tool_use", {
         ...common,
         tool_output: safeSlice(text || output, 8000),
         title: metadata.title ?? null,
@@ -720,7 +754,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
       });
       const args = input as Record<string, unknown> | undefined;
       if (tool === "subagent" && args && !args.sessionID) {
-        await observe(sid, "subagent_start", {
+        await observe(event, sid, "subagent_start", {
           subtask_id: id,
           agent: args.agent,
           prompt: safeSlice(args.prompt, 4000),
@@ -739,7 +773,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
           priority?: string;
         }) => ({ content, priority });
         if (todos.length)
-          await observe(sid, "task_completed", {
+          await observe(event, sid, "task_completed", {
             completed: todos
               .filter((t) => t.status === "completed")
               .map(summary),
@@ -759,7 +793,7 @@ export const AgentmemoryCapturePlugin = Plugin.define({
         const additions = diffs.reduce((n, f) => n + f.additions, 0);
         const deletions = diffs.reduce((n, f) => n + f.deletions, 0);
         if (additions || deletions)
-          await observe(sid, "session_diff", {
+          await observe(event, sid, "session_diff", {
             files: diffs.map((f) => f.file),
             additions,
             deletions,

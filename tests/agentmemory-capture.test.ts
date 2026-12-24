@@ -502,6 +502,105 @@ for (const url of ["http://memory.example.test", "not a url"]) {
   });
 }
 
+test("uses the upstream eventId format without merging distinct prompts or sessions", async () => {
+  const { prompt, observations } = await capture();
+  await prompt("s", "hello", { messageID: "msg" });
+  await prompt("s", "hello", { messageID: "msg" });
+  await prompt("s", "hello", { messageID: "other" });
+  await prompt("s", "updated", { messageID: "msg" });
+  await prompt("other", "hello", { messageID: "msg" });
+  await prompt("s", "hello");
+  const ids = observations.map((o) => o.eventId);
+  expect(ids[0]).toBe("evp_6d90338d086cf91857cf542ba355dba5");
+  expect(ids[1]).toBe(ids[0]);
+  expect(new Set(ids.slice(1, 5)).size).toBe(4);
+  expect(observations[5]).not.toHaveProperty("eventId");
+  expect(JSON.stringify(observations)).not.toContain('"msg"');
+});
+
+test("hashes redacted tool data consistently across metadata order and measured duration", async () => {
+  const { toolHooks, after, observations } = await capture();
+  const call = { sessionID: "s", id: "call", tool: "read", status: "completed", input: {} };
+  await toolHooks.get("execute.before")!(call);
+  await after({ ...call, result: { content: "ok", metadata: { key: 1, password: "first-secret" } } });
+  await after({ ...call, result: { content: "ok", metadata: { password: "second-secret", key: 1 } } });
+  await after({ ...call, result: { content: "changed", metadata: { key: 1, password: "first-secret" } } });
+  expect(observations[0].data.duration_ms).toBeNumber();
+  expect(observations[1].data.duration_ms).toBeNull();
+  expect(observations[0].eventId).toMatch(/^evp_[0-9a-f]{32}$/);
+  expect(observations[1].eventId).toBe(observations[0].eventId);
+  expect(observations[2].eventId).not.toBe(observations[0].eventId);
+  expect(JSON.stringify(observations)).not.toContain("-secret");
+});
+
+test("replaying a failed step after consuming its start keeps both derived identities stable", async () => {
+  const { emit, observations } = await capture();
+  const step = { sessionID: "s", assistantMessageID: "m" };
+  await emit({ type: "session.step.started", data: { ...step, started: 1, agent: "build", model: { id: "model" } } });
+  const failed = { type: "session.step.failed", id: "step", created: 3, data: {
+    ...step, files: ["x.ts"], error: { message: "failure" },
+  } };
+  await emit(failed);
+  await emit({ ...failed, created: 4 });
+  const ids = observations.map((o) => o.eventId);
+  expect(ids).toHaveLength(4);
+  expect(ids.every((id) => /^evp_[0-9a-f]{32}$/.test(id))).toBe(true);
+  expect(ids[0]).not.toBe(ids[1]);
+  expect(ids.slice(2)).toEqual(ids.slice(0, 2));
+});
+
+test("uses a finite host timestamp only when no event ID is available", async () => {
+  const { emit, observations } = await capture();
+  for (const created of [0, 0, 1, NaN]) {
+    await emit({ type: "session.execution.failed", created, data: { sessionID: "s", error: { message: "failure" } } });
+  }
+  const ids = observations.map((o) => o.eventId);
+  expect(ids[0]).toMatch(/^evp_[0-9a-f]{32}$/);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[2]).not.toBe(ids[0]);
+  expect(ids[3]).toBeUndefined();
+});
+
+test("reports HTTP failures once per endpoint until recovery without logging payloads or retrying", async () => {
+  const warnings: unknown[][] = [];
+  console.error = (...args) => { warnings.push(args); };
+  const statuses = [200, 201, 202, 400, 401, 422, 503, 503, 202, 503];
+  let sent = 0;
+  globalThis.fetch = (async (url) => {
+    if (!String(url).endsWith("/observe")) return Response.json({});
+    return new Response("private response", { status: statuses[sent++] });
+  }) as typeof fetch;
+  const plugin = await setup();
+  for (const status of statuses) await plugin.prompt("secret-session", `private prompt ${status}`);
+  expect(sent).toBe(statuses.length);
+  expect(warnings).toEqual([400, 401, 422, 503, 503].map((status) => [
+    `[agentmemory] POST /observe failed: HTTP ${status}`,
+  ]));
+});
+
+test("keeps capture nonfatal on timeout, transport failure and JSON endpoint rejection", async () => {
+  const warnings: unknown[][] = [];
+  console.error = (...args) => { warnings.push(args); };
+  let attempts = 0;
+  globalThis.fetch = (async (url) => {
+    if (String(url).endsWith("/context")) return new Response("private response", { status: 401 });
+    if (String(url).endsWith("/observe")) {
+      if (++attempts === 1) throw new DOMException("private timeout", "TimeoutError");
+      throw new Error("private network details");
+    }
+    return Response.json({});
+  }) as typeof fetch;
+  const plugin = await setup();
+  await plugin.prompt("s", "first");
+  await plugin.modelContext("s");
+  await plugin.prompt("s", "second");
+  expect(warnings).toEqual([
+    ["[agentmemory] POST /observe failed: timeout"],
+    ["[agentmemory] POST /context failed: HTTP 401"],
+    ["[agentmemory] POST /observe failed: request failed"],
+  ]);
+});
+
 test("preserves the parent session identity on session start while redacting its title", async () => {
   const starts: any[] = [];
   globalThis.fetch = (async (url, init) => {

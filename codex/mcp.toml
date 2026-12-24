@@ -27,7 +27,7 @@ args = ["-y", "@upstash/context7-mcp"]
 
 [mcp_servers.agentmemory]
 command = "npx"
-args = ["-y", "@agentmemory/mcp"]
+args = ["-y", "@agentmemory/mcp@0.9.40"]
 env_vars = ["AGENTMEMORY_URL", "AGENTMEMORY_SECRET"]
 
 [mcp_servers.deepwiki]

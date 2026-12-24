@@ -29,29 +29,26 @@
         ]
       },
       "exa": {
-        "type": "local",
+        "type": "remote",
         "disabled": false,
         "timeout": {
           "execution": 180000
         },
-        "command": [
-          "npx",
-          "-y",
-          "exa-mcp-server"
-        ]
+        "url": "https://mcp.exa.ai/mcp",
+        "headers": {
+          "x-api-key": "{env:EXA_API_KEY}"
+        }
       },
       "context7": {
-        "type": "local",
+        "type": "remote",
         "disabled": false,
         "timeout": {
           "execution": 180000
         },
-        "command": [
-          "npx",
-          "-y",
-          "@upstash/context7-mcp",
-          "--api-key",
-          "{env:CONTEXT7_API_KEY}"        ]
+        "url": "https://mcp.context7.com/mcp",
+        "headers": {
+          "CONTEXT7_API_KEY": "{env:CONTEXT7_API_KEY}"
+        }
       },
       "deepwiki": {
         "type": "remote",
@@ -64,7 +61,8 @@
         "timeout": {
           "execution": 180000
         },
-        "url": "https://mcp.grep.app"
+        "url": "https://mcp.grep.app",
+        "timeout": 60000
       },
       "mise": {
         "type": "local",
